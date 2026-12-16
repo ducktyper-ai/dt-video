@@ -42,10 +42,11 @@ class ArtifactStore:
         layout.ensure()
         return layout
 
+    def episode_id_for(self, title: str) -> str:
+        return f"{slugify(title)}-{hashlib.sha256(title.encode()).hexdigest()[:8]}"
+
     def create_episode(self, title: str, profile: ContentProfile) -> EpisodeState:
-        stem = slugify(title)
-        suffix = hashlib.sha256(title.encode()).hexdigest()[:8]
-        episode_id = f"{stem}-{suffix}"
+        episode_id = self.episode_id_for(title)
         layout = self.layout(episode_id)
         state = EpisodeState(episode_id=episode_id, profile=profile, title=title)
         self.write_state(state)

@@ -88,6 +88,18 @@ class IngestTool(BaseZeoTool):
     def run(self, request: IngestRequest, ctx: ToolContext) -> CapabilityResult[EpisodeState]:
         store = _store(request.workspace)
         title = request.title or request.source.stem
+        episode_id = store.episode_id_for(title)
+        # The id comes from the title alone: never reset an episode that already holds a recording.
+        if (store.episodes_dir / episode_id / "episode.json").exists():
+            existing = store.load_state(episode_id)
+            if existing.source:
+                same = request.source.is_file() and sha256_file(request.source) == existing.source.sha256
+                if same and existing.profile == request.profile:
+                    return CapabilityResult.ok(data=existing, msg=f"Already ingested {episode_id}")
+                return CapabilityResult.fail(
+                    msg=f"Episode {episode_id} already holds another recording or profile; use a different --title",
+                    code="QC_EPISODE_EXISTS",
+                )
         state = store.create_episode(title, request.profile)
         try:
             copied = store.ingest_source(state.episode_id, request.source)
