@@ -61,3 +61,28 @@ def test_review_approve_reject(tmp_workspace: Path) -> None:
         tmp_workspace,
     )
     assert rejected.data and rejected.data.moments[0].status == MomentStatus.REJECTED
+
+
+def test_rerun_keeps_review_decisions(tmp_workspace: Path) -> None:
+    from quackvideo.capabilities.pipeline import AnalyzeTool, EpisodeRequest, ReviewActionRequest, ReviewApproveTool
+    from quackvideo.providers.transcription import get_transcription_provider
+
+    store = ArtifactStore(ProjectConfig(workspace=tmp_workspace))
+    state = store.create_episode("rerun", ContentProfile.TALKING_HEAD)
+    transcript = get_transcription_provider("fake", None).transcribe("unused", 120.0, "en", "abc")
+    store.write_json(state.episode_id, PipelineStage.TRANSCRIBE, "transcript.json", transcript)
+    runner = ToolRunner()
+    request = EpisodeRequest(episode_id=state.episode_id, workspace=tmp_workspace)
+    first = runner.run(AnalyzeTool(), request, tmp_workspace)
+    assert first.data
+    moment_id = first.data.moments[0].moment_id
+    runner.run(
+        ReviewApproveTool(),
+        ReviewActionRequest(episode_id=state.episode_id, workspace=tmp_workspace, moment_id=moment_id),
+        tmp_workspace,
+    )
+
+    second = runner.run(AnalyzeTool(), request, tmp_workspace)
+
+    assert second.data
+    assert second.data.by_id(moment_id).status == MomentStatus.APPROVED

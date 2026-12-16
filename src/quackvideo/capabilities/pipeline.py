@@ -216,6 +216,15 @@ class AnalyzeTool(BaseZeoTool):
         settings = Settings()
         payload = store.read_json(state.episode_id, PipelineStage.TRANSCRIBE, "transcript.json")
         transcript = Transcript.model_validate(payload)
+        digest = state.source.sha256 if state.source else "none"
+        cache_key = f"{digest}:{sha256_file(store.layout(state.episode_id).stage_dir(PipelineStage.TRANSCRIBE) / 'transcript.json')}"
+        # A re-run must not discard review decisions. The bare source digest is the key older episodes recorded.
+        cached = any(store.stage_complete(state, PipelineStage.ANALYZE, key) for key in (cache_key, digest))
+        if cached and not request.force:
+            review = ReviewManifest.model_validate(
+                store.read_json(state.episode_id, PipelineStage.REVIEW, "review.json")
+            )
+            return CapabilityResult.ok(data=review, msg="Analysis cache hit")
         engine = _engine()
         source = Path(state.source.path) if state.source else None
         cuts: list[float] = []
@@ -237,8 +246,7 @@ class AnalyzeTool(BaseZeoTool):
         review_path = store.write_json(state.episode_id, PipelineStage.ANALYZE, "review.json", review)
         store.write_json(state.episode_id, PipelineStage.ANALYZE, "chapters.json", chapters)
         store.write_json(state.episode_id, PipelineStage.REVIEW, "review.json", review)
-        digest = state.source.sha256 if state.source else "none"
-        store.mark_stage(state, PipelineStage.ANALYZE, "success", digest, [review_path], "analyzed")
+        store.mark_stage(state, PipelineStage.ANALYZE, "success", cache_key, [review_path], "analyzed")
         return CapabilityResult.ok(data=review, msg=f"Proposed {len(moments)} moments")
 
 
