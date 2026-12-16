@@ -1,9 +1,15 @@
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
+
+from quackvideo.capabilities import pipeline
 from quackvideo.capabilities.pipeline import IngestRequest, IngestTool
 from quackvideo.capabilities.support import ToolRunner
 from quackvideo.domain.enums import ContentProfile, PipelineStage
-from quackvideo.domain.models import ProjectConfig, SourceAsset
+from quackvideo.domain.models import ProbeResult, ProjectConfig, SourceAsset
 from quackvideo.store import ArtifactStore, sha256_file
 
 
@@ -25,7 +31,8 @@ def _ingested(workspace: Path) -> tuple[ArtifactStore, str, Path]:
 
 def _ingest(workspace: Path, source: Path) -> str:
     request = IngestRequest(source=source, profile=ContentProfile.SOCIAL, title="talk", workspace=workspace)
-    return str(ToolRunner().run(IngestTool(), request, workspace).status.value)
+    result = ToolRunner().run(IngestTool(), request, workspace)
+    return str(result.status.value)
 
 
 def test_ingest_same_recording_keeps_episode(tmp_workspace: Path) -> None:
@@ -43,4 +50,36 @@ def test_ingest_other_recording_with_same_title_is_refused(tmp_workspace: Path) 
     other.write_bytes(b"second recording")
 
     assert _ingest(tmp_workspace, other) == "error"
+    assert store.load_state(episode_id) == before
+
+
+def test_concurrent_ingest_with_same_title_admits_one(tmp_workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def slow_probe(path: Path) -> ProbeResult:
+        time.sleep(0.3)
+        return ProbeResult(path=path, duration=10.0, has_video=True, has_audio=True)
+
+    monkeypatch.setattr(pipeline, "_engine", lambda: SimpleNamespace(probe=slow_probe))
+    monkeypatch.setattr(pipeline, "detect_black", lambda engine, path: [])
+    monkeypatch.setattr(pipeline, "detect_silence", lambda engine, path: [])
+    sources = [tmp_workspace / "a.mp4", tmp_workspace / "b.mp4"]
+    for source in sources:
+        source.write_bytes(source.name.encode())
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = list(pool.map(lambda source: _ingest(tmp_workspace, source), sources))
+
+    assert sorted(statuses) == ["error", "success"]
+
+
+def test_missing_source_is_reported_as_missing(tmp_workspace: Path) -> None:
+    store, episode_id, _ = _ingested(tmp_workspace)
+    before = store.load_state(episode_id)
+
+    request = IngestRequest(
+        source=tmp_workspace / "gone.mp4", profile=ContentProfile.SOCIAL, title="talk", workspace=tmp_workspace
+    )
+    result = ToolRunner().run(IngestTool(), request, tmp_workspace)
+
+    assert result.status.value == "error"
+    assert "not found" in result.human_message
     assert store.load_state(episode_id) == before

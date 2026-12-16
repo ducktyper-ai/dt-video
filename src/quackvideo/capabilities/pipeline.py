@@ -88,12 +88,18 @@ class IngestTool(BaseZeoTool):
     def run(self, request: IngestRequest, ctx: ToolContext) -> CapabilityResult[EpisodeState]:
         store = _store(request.workspace)
         title = request.title or request.source.stem
+        with store.episode_lock(store.episode_id_for(title)):
+            return self._ingest(request, store, title)
+
+    def _ingest(self, request: IngestRequest, store: ArtifactStore, title: str) -> CapabilityResult[EpisodeState]:
         episode_id = store.episode_id_for(title)
         # The id comes from the title alone: never reset an episode that already holds a recording.
         if (store.episodes_dir / episode_id / "episode.json").exists():
             existing = store.load_state(episode_id)
             if existing.source:
-                same = request.source.is_file() and sha256_file(request.source) == existing.source.sha256
+                if not request.source.is_file():
+                    return CapabilityResult.fail(msg=f"Source not found: {request.source}", code="QC_INGEST_FAIL")
+                same = sha256_file(request.source) == existing.source.sha256
                 if same and existing.profile == request.profile:
                     return CapabilityResult.ok(data=existing, msg=f"Already ingested {episode_id}")
                 return CapabilityResult.fail(

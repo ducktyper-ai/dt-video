@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
 
@@ -44,6 +47,15 @@ class ArtifactStore:
 
     def episode_id_for(self, title: str) -> str:
         return f"{slugify(title)}-{hashlib.sha256(title.encode()).hexdigest()[:8]}"
+
+    @contextmanager
+    def episode_lock(self, episode_id: str) -> Iterator[None]:
+        """Exclusive across processes and threads; released if the holder dies."""
+        locks = self.workspace / ".locks"
+        locks.mkdir(exist_ok=True)
+        with (locks / f"{episode_id}.lock").open("w") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
 
     def create_episode(self, title: str, profile: ContentProfile) -> EpisodeState:
         episode_id = self.episode_id_for(title)
