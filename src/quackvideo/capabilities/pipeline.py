@@ -14,6 +14,7 @@ from quackvideo.analysis.moments import chapters_from_transcript
 from quackvideo.domain.enums import ContentProfile, MomentStatus, PipelineStage, PlatformName
 from quackvideo.domain.models import (
     EpisodeState,
+    Moment,
     PerformanceSignal,
     ProjectConfig,
     QcIssue,
@@ -217,14 +218,19 @@ class AnalyzeTool(BaseZeoTool):
         payload = store.read_json(state.episode_id, PipelineStage.TRANSCRIBE, "transcript.json")
         transcript = Transcript.model_validate(payload)
         digest = state.source.sha256 if state.source else "none"
-        cache_key = f"{digest}:{sha256_file(store.layout(state.episode_id).stage_dir(PipelineStage.TRANSCRIBE) / 'transcript.json')}"
-        # A re-run must not discard review decisions. The bare source digest is the key older episodes recorded.
-        cached = any(store.stage_complete(state, PipelineStage.ANALYZE, key) for key in (cache_key, digest))
-        if cached and not request.force:
-            review = ReviewManifest.model_validate(
+        layout = store.layout(state.episode_id)
+        metrics_path = layout.stage_dir(PipelineStage.PACKAGE) / "metrics.json"
+        transcript_hash = sha256_file(layout.stage_dir(PipelineStage.TRANSCRIBE) / "transcript.json")
+        metrics_hash = sha256_file(metrics_path) if metrics_path.exists() else "none"
+        cache_key = f"{digest}:{transcript_hash}:{metrics_hash}"
+        review_file = layout.stage_dir(PipelineStage.REVIEW) / "review.json"
+        previous: ReviewManifest | None = None
+        if review_file.exists() and not request.force:
+            previous = ReviewManifest.model_validate(
                 store.read_json(state.episode_id, PipelineStage.REVIEW, "review.json")
             )
-            return CapabilityResult.ok(data=review, msg="Analysis cache hit")
+            if store.stage_complete(state, PipelineStage.ANALYZE, cache_key):
+                return CapabilityResult.ok(data=previous, msg="Analysis cache hit")
         engine = _engine()
         source = Path(state.source.path) if state.source else None
         cuts: list[float] = []
@@ -233,7 +239,6 @@ class AnalyzeTool(BaseZeoTool):
                 cuts = detect_scenes(engine, source)
             except MediaError:
                 cuts = []
-        metrics_path = store.layout(state.episode_id).stage_dir(PipelineStage.PACKAGE) / "metrics.json"
         prior: list[PerformanceSignal] = []
         if metrics_path.exists():
             import json
@@ -241,6 +246,12 @@ class AnalyzeTool(BaseZeoTool):
             prior = [PerformanceSignal.model_validate(item) for item in json.loads(metrics_path.read_text())]
         provider = get_analysis_provider(settings.analysis_provider)
         moments = provider.propose(transcript, state.profile, cuts, prior)
+        if previous:
+            record = state.stages.get(PipelineStage.ANALYZE.value)
+            recorded = (record.input_hash or "") if record else ""
+            # Older records hold the source digest alone, so their transcript counts as unknown.
+            same_transcript = recorded.startswith(f"{digest}:{transcript_hash}:")
+            moments = _carry_decisions(previous.moments, moments, same_transcript)
         chapters = chapters_from_transcript(transcript)
         review = ReviewManifest(episode_id=state.episode_id, moments=moments)
         review_path = store.write_json(state.episode_id, PipelineStage.ANALYZE, "review.json", review)
@@ -248,6 +259,20 @@ class AnalyzeTool(BaseZeoTool):
         store.write_json(state.episode_id, PipelineStage.REVIEW, "review.json", review)
         store.mark_stage(state, PipelineStage.ANALYZE, "success", cache_key, [review_path], "analyzed")
         return CapabilityResult.ok(data=review, msg=f"Proposed {len(moments)} moments")
+
+
+def _carry_decisions(previous: list[Moment], proposed: list[Moment], same_transcript: bool) -> list[Moment]:
+    """Keep a review decision only where the moment it was made on is evidently unchanged."""
+    decided = {m.moment_id: m for m in previous if m.status != MomentStatus.PENDING}
+    merged: list[Moment] = []
+    for moment in proposed:
+        old = decided.pop(moment.moment_id, None)
+        if old and (old.title, old.hook) == (moment.title, moment.hook):
+            kept = {"status": old.status, "notes": old.notes, "start": old.start, "end": old.end}
+            moment = moment.model_copy(update=kept)
+        merged.append(moment)
+    # A re-ranking can drop a decided moment; with the same transcript it is still valid.
+    return merged + list(decided.values()) if same_transcript else merged
 
 
 class ReviewApproveTool(BaseZeoTool):

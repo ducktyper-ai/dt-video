@@ -86,3 +86,68 @@ def test_rerun_keeps_review_decisions(tmp_workspace: Path) -> None:
 
     assert second.data
     assert second.data.by_id(moment_id).status == MomentStatus.APPROVED
+
+
+def _analyzed_with_approval(workspace: Path) -> tuple[ArtifactStore, str, str]:
+    from quackvideo.capabilities.pipeline import ReviewActionRequest, ReviewApproveTool
+    from quackvideo.providers.transcription import get_transcription_provider
+
+    store = ArtifactStore(ProjectConfig(workspace=workspace))
+    episode_id = store.create_episode("decisions", ContentProfile.TALKING_HEAD).episode_id
+    transcript = get_transcription_provider("fake", None).transcribe("unused", 120.0, "en", "abc")
+    store.write_json(episode_id, PipelineStage.TRANSCRIBE, "transcript.json", transcript)
+    moment_id = _analyze(workspace, episode_id).moments[0].moment_id
+    ToolRunner().run(
+        ReviewApproveTool(),
+        ReviewActionRequest(episode_id=episode_id, workspace=workspace, moment_id=moment_id, notes="keep"),
+        workspace,
+    )
+    return store, episode_id, moment_id
+
+
+def _analyze(workspace: Path, episode_id: str) -> ReviewManifest:
+    from quackvideo.capabilities.pipeline import AnalyzeTool, EpisodeRequest
+
+    request = EpisodeRequest(episode_id=episode_id, workspace=workspace)
+    result = ToolRunner().run(AnalyzeTool(), request, workspace)
+    assert result.data
+    return result.data
+
+
+def _record_legacy_key(store: ArtifactStore, episode_id: str) -> None:
+    state = store.load_state(episode_id)
+    state.stages[PipelineStage.ANALYZE.value].input_hash = "none"
+    store.write_state(state)
+
+
+def test_legacy_analysis_keeps_decision_on_unchanged_moment(tmp_workspace: Path) -> None:
+    store, episode_id, moment_id = _analyzed_with_approval(tmp_workspace)
+    _record_legacy_key(store, episode_id)
+
+    moment = _analyze(tmp_workspace, episode_id).by_id(moment_id)
+
+    assert (moment.status, moment.notes) == (MomentStatus.APPROVED, "keep")
+
+
+def test_legacy_analysis_drops_decision_after_retranscription(tmp_workspace: Path) -> None:
+    store, episode_id, _ = _analyzed_with_approval(tmp_workspace)
+    _record_legacy_key(store, episode_id)
+    transcript = store.read_json(episode_id, PipelineStage.TRANSCRIBE, "transcript.json")
+    for segment in transcript["segments"]:
+        segment["text"] = "Completely different words. " + segment["text"]
+    store.write_json(episode_id, PipelineStage.TRANSCRIBE, "transcript.json", transcript)
+
+    review = _analyze(tmp_workspace, episode_id)
+
+    assert {moment.status for moment in review.moments} == {MomentStatus.PENDING}
+
+
+def test_imported_metrics_are_applied_and_decision_kept(tmp_workspace: Path) -> None:
+    store, episode_id, moment_id = _analyzed_with_approval(tmp_workspace)
+    metrics = [{"moment_id": moment_id, "platform": "tiktok", "views": 1000, "retention_3s": 0.8}]
+    store.write_json(episode_id, PipelineStage.PACKAGE, "metrics.json", metrics)
+
+    moment = _analyze(tmp_workspace, episode_id).by_id(moment_id)
+
+    assert moment.scores.prior_performance > 0
+    assert moment.status == MomentStatus.APPROVED
