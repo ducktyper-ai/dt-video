@@ -83,3 +83,26 @@ def test_missing_source_is_reported_as_missing(tmp_workspace: Path) -> None:
     assert result.status.value == "error"
     assert "not found" in result.human_message
     assert store.load_state(episode_id) == before
+
+
+def test_ingest_restores_a_missing_workspace_recording(tmp_workspace: Path) -> None:
+    store, episode_id, source = _ingested(tmp_workspace)
+    before = store.load_state(episode_id)
+    source.unlink()
+    original = tmp_workspace / "original" / "talk.mp4"
+    original.parent.mkdir()
+    original.write_bytes(b"first recording")
+
+    assert _ingest(tmp_workspace, original) == "success"
+    assert source.read_bytes() == b"first recording"
+    assert store.load_state(episode_id) == before
+
+
+def test_ingest_restores_a_changed_workspace_recording(tmp_workspace: Path) -> None:
+    store, episode_id, source = _ingested(tmp_workspace)
+    original = tmp_workspace / "original.mp4"
+    original.write_bytes(b"first recording")
+    source.write_bytes(b"damaged")
+
+    assert _ingest(tmp_workspace, original) == "success"
+    assert source.read_bytes() == b"first recording"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -101,7 +102,13 @@ class IngestTool(BaseZeoTool):
                     return CapabilityResult.fail(msg=f"Source not found: {request.source}", code="QC_INGEST_FAIL")
                 same = sha256_file(request.source) == existing.source.sha256
                 if same and existing.profile == request.profile:
-                    return CapabilityResult.ok(data=existing, msg=f"Already ingested {episode_id}")
+                    held = Path(existing.source.path)
+                    if held.is_file() and sha256_file(held) == existing.source.sha256:
+                        return CapabilityResult.ok(data=existing, msg=f"Already ingested {episode_id}")
+                    # The workspace copy is gone or changed: put the recorded recording back, state untouched.
+                    held.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(request.source, held)
+                    return CapabilityResult.ok(data=existing, msg=f"Restored the recording of {episode_id}")
                 return CapabilityResult.fail(
                     msg=f"Episode {episode_id} already holds another recording or profile; use a different --title",
                     code="QC_EPISODE_EXISTS",
