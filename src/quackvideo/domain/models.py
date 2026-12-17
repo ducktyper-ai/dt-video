@@ -147,6 +147,8 @@ class Moment(BaseModel):
     scores: MomentScores = Field(default_factory=MomentScores)
     status: MomentStatus = MomentStatus.PENDING
     notes: str = ""
+    # SHA-256 of the transcript window this moment was proposed from; None on records made before it existed.
+    text_sha256: str | None = None
 
     @property
     def duration(self) -> float:

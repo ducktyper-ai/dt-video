@@ -231,6 +231,12 @@ class AnalyzeTool(BaseZeoTool):
             )
             if store.stage_complete(state, PipelineStage.ANALYZE, cache_key):
                 return CapabilityResult.ok(data=previous, msg="Analysis cache hit")
+            if any(m.status != MomentStatus.PENDING and m.text_sha256 is None for m in previous.moments):
+                return CapabilityResult.fail(
+                    msg="Review decisions were made on inputs this episode did not record, so they cannot be "
+                    "matched to the transcript. Run compose to use them as they are, or analyze --force to start over.",
+                    code="QC_REVIEW_UNVERIFIED",
+                )
         engine = _engine()
         source = Path(state.source.path) if state.source else None
         cuts: list[float] = []
@@ -246,33 +252,43 @@ class AnalyzeTool(BaseZeoTool):
             prior = [PerformanceSignal.model_validate(item) for item in json.loads(metrics_path.read_text())]
         provider = get_analysis_provider(settings.analysis_provider)
         moments = provider.propose(transcript, state.profile, cuts, prior)
+        dropped = 0
         if previous:
             record = state.stages.get(PipelineStage.ANALYZE.value)
             recorded = (record.input_hash or "") if record else ""
             # Older records hold the source digest alone, so their transcript counts as unknown.
             same_transcript = recorded.startswith(f"{digest}:{transcript_hash}:")
-            moments = _carry_decisions(previous.moments, moments, same_transcript)
+            moments, dropped = _carry_decisions(previous.moments, moments, same_transcript)
         chapters = chapters_from_transcript(transcript)
         review = ReviewManifest(episode_id=state.episode_id, moments=moments)
         review_path = store.write_json(state.episode_id, PipelineStage.ANALYZE, "review.json", review)
         store.write_json(state.episode_id, PipelineStage.ANALYZE, "chapters.json", chapters)
         store.write_json(state.episode_id, PipelineStage.REVIEW, "review.json", review)
         store.mark_stage(state, PipelineStage.ANALYZE, "success", cache_key, [review_path], "analyzed")
-        return CapabilityResult.ok(data=review, msg=f"Proposed {len(moments)} moments")
+        note = f"; {dropped} earlier decisions no longer apply" if dropped else ""
+        return CapabilityResult.ok(data=review, msg=f"Proposed {len(moments)} moments{note}")
 
 
-def _carry_decisions(previous: list[Moment], proposed: list[Moment], same_transcript: bool) -> list[Moment]:
-    """Keep a review decision only where the moment it was made on is evidently unchanged."""
+def _carry_decisions(previous: list[Moment], proposed: list[Moment], same_transcript: bool) -> tuple[list[Moment], int]:
+    """Keep a review decision only where the transcript text it was made on is unchanged.
+
+    Returns the moments and how many decisions no longer apply.
+    """
     decided = {m.moment_id: m for m in previous if m.status != MomentStatus.PENDING}
+    total = len(decided)
     merged: list[Moment] = []
+    carried = 0
     for moment in proposed:
         old = decided.pop(moment.moment_id, None)
-        if old and (old.title, old.hook) == (moment.title, moment.hook):
+        if old and old.text_sha256 is not None and old.text_sha256 == moment.text_sha256:
             kept = {"status": old.status, "notes": old.notes, "start": old.start, "end": old.end}
             moment = moment.model_copy(update=kept)
+            carried += 1
         merged.append(moment)
     # A re-ranking can drop a decided moment; with the same transcript it is still valid.
-    return merged + list(decided.values()) if same_transcript else merged
+    if same_transcript:
+        return merged + list(decided.values()), 0
+    return merged, total - carried
 
 
 class ReviewApproveTool(BaseZeoTool):

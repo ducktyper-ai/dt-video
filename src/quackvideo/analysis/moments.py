@@ -100,6 +100,7 @@ def rank_moments(
         moments.append(
             Moment(
                 moment_id=moment_id,
+                text_sha256=hashlib.sha256(text.encode()).hexdigest(),
                 start=round(start, 3),
                 end=round(end, 3),
                 title=first_sentence[:72] or f"Clip {index + 1}",
