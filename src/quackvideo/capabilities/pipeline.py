@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -215,12 +216,10 @@ class AnalyzeTool(BaseZeoTool):
         store = _store(request.workspace)
         state = store.load_state(request.episode_id)
         settings = Settings()
-        payload = store.read_json(state.episode_id, PipelineStage.TRANSCRIBE, "transcript.json")
-        transcript = Transcript.model_validate(payload)
+        transcript, transcript_hash = _load_transcript(store, state.episode_id)
         digest = state.source.sha256 if state.source else "none"
         layout = store.layout(state.episode_id)
         metrics_path = layout.stage_dir(PipelineStage.PACKAGE) / "metrics.json"
-        transcript_hash = sha256_file(layout.stage_dir(PipelineStage.TRANSCRIBE) / "transcript.json")
         metrics_hash = sha256_file(metrics_path) if metrics_path.exists() else "none"
         cache_key = f"{digest}:{transcript_hash}:{metrics_hash}"
         review_file = layout.stage_dir(PipelineStage.REVIEW) / "review.json"
@@ -316,15 +315,26 @@ class ReviewRejectTool(BaseZeoTool):
         return _mutate_review(request, MomentStatus.REJECTED)
 
 
+def _load_transcript(store: ArtifactStore, episode_id: str) -> tuple[Transcript, str]:
+    """Read the transcript once: the parsed value and its hash come from the same bytes."""
+    path = store.layout(episode_id).stage_dir(PipelineStage.TRANSCRIBE) / "transcript.json"
+    raw = path.read_bytes()
+    return Transcript.model_validate_json(raw), hashlib.sha256(raw).hexdigest()
+
+
 def _mutate_review(request: ReviewActionRequest, status: MomentStatus) -> CapabilityResult[ReviewManifest]:
     store = _store(request.workspace)
-    transcript_file = store.layout(request.episode_id).stage_dir(PipelineStage.TRANSCRIBE) / "transcript.json"
-    if transcript_file.exists():
+    try:
+        transcript: Transcript | None
+        transcript, transcript_hash = _load_transcript(store, request.episode_id)
+    except FileNotFoundError:
+        transcript, transcript_hash = None, ""
+    if transcript is not None:
         # A decision is recorded against the current transcript, so the review shown must come from it.
         state = store.load_state(request.episode_id)
         record = state.stages.get(PipelineStage.ANALYZE.value)
         source = state.source.sha256 if state.source else "none"
-        if not record or not (record.input_hash or "").startswith(f"{source}:{sha256_file(transcript_file)}:"):
+        if not record or not (record.input_hash or "").startswith(f"{source}:{transcript_hash}:"):
             return CapabilityResult.fail(
                 msg="This review was not made from the current transcript; run analyze (or analyze --force) first",
                 code="QC_REVIEW_STALE",
@@ -342,13 +352,7 @@ def _mutate_review(request: ReviewActionRequest, status: MomentStatus) -> Capabi
         moment.start = request.start
     if request.end is not None:
         moment.end = request.end
-    try:
-        transcript = Transcript.model_validate(
-            store.read_json(request.episode_id, PipelineStage.TRANSCRIBE, "transcript.json")
-        )
-        moment.text_sha256 = window_digest(transcript, moment.start, moment.end)
-    except FileNotFoundError:
-        moment.text_sha256 = None
+    moment.text_sha256 = window_digest(transcript, moment.start, moment.end) if transcript else None
     store.write_json(request.episode_id, PipelineStage.REVIEW, "review.json", review)
     store.write_json(request.episode_id, PipelineStage.ANALYZE, "review.json", review)
     return CapabilityResult.ok(data=review, msg=f"{status} {moment.moment_id}")

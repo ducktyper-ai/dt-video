@@ -1,4 +1,7 @@
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from quackvideo.capabilities.pipeline import MetricsImportRequest, MetricsImportTool
 from quackvideo.capabilities.support import ToolRunner
@@ -259,3 +262,34 @@ def test_review_action_is_refused_on_a_review_not_made_by_analyze(tmp_workspace:
     )
 
     assert result.status.value == "error"
+
+
+def test_review_action_digest_comes_from_the_transcript_it_checked(
+    tmp_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quackvideo.analysis.captions import window_digest
+    from quackvideo.capabilities.pipeline import ReviewActionRequest, ReviewApproveTool
+    from quackvideo.domain.models import Transcript
+
+    store, episode_id, moment_id = _analyzed_with_approval(tmp_workspace)
+    checked = Transcript.model_validate(store.read_json(episode_id, PipelineStage.TRANSCRIBE, "transcript.json"))
+    real_read = ArtifactStore.read_json
+
+    def read_json_after_a_rewrite(self: ArtifactStore, episode: str, stage: PipelineStage, name: str) -> Any:
+        if name == "review.json":
+            # The review is read right after the freshness check; replace the transcript at that moment.
+            _retranscribe(store, episode_id)
+        return real_read(self, episode, stage, name)
+
+    monkeypatch.setattr(ArtifactStore, "read_json", read_json_after_a_rewrite)
+    result = ToolRunner().run(
+        ReviewApproveTool(),
+        ReviewActionRequest(episode_id=episode_id, workspace=tmp_workspace, moment_id=moment_id),
+        tmp_workspace,
+    )
+    monkeypatch.undo()
+
+    assert result.data
+    moment = result.data.by_id(moment_id)
+    assert moment.text_sha256 == window_digest(checked, moment.start, moment.end)
+    assert {m.status for m in _analyze(tmp_workspace, episode_id).moments} == {MomentStatus.PENDING}
