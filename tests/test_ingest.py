@@ -106,3 +106,21 @@ def test_ingest_restores_a_changed_workspace_recording(tmp_workspace: Path) -> N
 
     assert _ingest(tmp_workspace, original) == "success"
     assert source.read_bytes() == b"first recording"
+
+
+def test_restore_that_fails_the_saved_digest_is_an_error_and_keeps_nothing(
+    tmp_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, episode_id, source = _ingested(tmp_workspace)
+    original = tmp_workspace / "original.mp4"
+    original.write_bytes(b"first recording")
+    source.unlink()
+
+    def corrupt_copy(src: Path, dst: Path) -> None:
+        Path(dst).write_bytes(b"not the recording")
+
+    monkeypatch.setattr(pipeline.shutil, "copy2", corrupt_copy)
+
+    assert _ingest(tmp_workspace, original) == "error"
+    assert not source.exists()
+    assert not list(source.parent.glob("*.restoring"))
