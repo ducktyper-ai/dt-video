@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from zeo_core.contracts import CapabilityResult
 from zeo_core.tools import BaseZeoTool, ToolContext
 
-from quackvideo.analysis.captions import slice_transcript, write_markdown, write_srt, write_vtt
+from quackvideo.analysis.captions import slice_transcript, window_digest, write_markdown, write_srt, write_vtt
 from quackvideo.analysis.moments import chapters_from_transcript
 from quackvideo.domain.enums import ContentProfile, MomentStatus, PipelineStage, PlatformName
 from quackvideo.domain.models import (
@@ -258,7 +258,7 @@ class AnalyzeTool(BaseZeoTool):
             recorded = (record.input_hash or "") if record else ""
             # Older records hold the source digest alone, so their transcript counts as unknown.
             same_transcript = recorded.startswith(f"{digest}:{transcript_hash}:")
-            moments, dropped = _carry_decisions(previous.moments, moments, same_transcript)
+            moments, dropped = _carry_decisions(previous.moments, moments, transcript, same_transcript)
         chapters = chapters_from_transcript(transcript)
         review = ReviewManifest(episode_id=state.episode_id, moments=moments)
         review_path = store.write_json(state.episode_id, PipelineStage.ANALYZE, "review.json", review)
@@ -269,7 +269,9 @@ class AnalyzeTool(BaseZeoTool):
         return CapabilityResult.ok(data=review, msg=f"Proposed {len(moments)} moments{note}")
 
 
-def _carry_decisions(previous: list[Moment], proposed: list[Moment], same_transcript: bool) -> tuple[list[Moment], int]:
+def _carry_decisions(
+    previous: list[Moment], proposed: list[Moment], transcript: Transcript, same_transcript: bool
+) -> tuple[list[Moment], int]:
     """Keep a review decision only where the transcript text it was made on is unchanged.
 
     Returns the moments and how many decisions no longer apply.
@@ -280,8 +282,15 @@ def _carry_decisions(previous: list[Moment], proposed: list[Moment], same_transc
     carried = 0
     for moment in proposed:
         old = decided.pop(moment.moment_id, None)
-        if old and old.text_sha256 is not None and old.text_sha256 == moment.text_sha256:
-            kept = {"status": old.status, "notes": old.notes, "start": old.start, "end": old.end}
+        # The digest covers the bounds the decision was made on, which a reviewer may have edited.
+        if old and old.text_sha256 is not None and old.text_sha256 == window_digest(transcript, old.start, old.end):
+            kept = {
+                "status": old.status,
+                "notes": old.notes,
+                "start": old.start,
+                "end": old.end,
+                "text_sha256": old.text_sha256,
+            }
             moment = moment.model_copy(update=kept)
             carried += 1
         merged.append(moment)
@@ -322,6 +331,13 @@ def _mutate_review(request: ReviewActionRequest, status: MomentStatus) -> Capabi
         moment.start = request.start
     if request.end is not None:
         moment.end = request.end
+    try:
+        transcript = Transcript.model_validate(
+            store.read_json(request.episode_id, PipelineStage.TRANSCRIBE, "transcript.json")
+        )
+        moment.text_sha256 = window_digest(transcript, moment.start, moment.end)
+    except FileNotFoundError:
+        moment.text_sha256 = None
     store.write_json(request.episode_id, PipelineStage.REVIEW, "review.json", review)
     store.write_json(request.episode_id, PipelineStage.ANALYZE, "review.json", review)
     return CapabilityResult.ok(data=review, msg=f"{status} {moment.moment_id}")

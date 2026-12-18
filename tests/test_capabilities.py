@@ -187,3 +187,43 @@ def test_imported_metrics_are_applied_and_decision_kept(tmp_workspace: Path) -> 
 
     assert moment.scores.prior_performance > 0
     assert moment.status == MomentStatus.APPROVED
+
+
+def test_decision_is_dropped_when_text_changes_inside_edited_bounds(tmp_workspace: Path) -> None:
+    from quackvideo.capabilities.pipeline import ReviewActionRequest, ReviewApproveTool
+
+    store, episode_id, moment_id = _analyzed_with_approval(tmp_workspace)
+    original_end = store.read_json(episode_id, PipelineStage.REVIEW, "review.json")["moments"][0]["end"]
+    ToolRunner().run(
+        ReviewApproveTool(),
+        ReviewActionRequest(episode_id=episode_id, workspace=tmp_workspace, moment_id=moment_id, end=original_end + 16),
+        tmp_workspace,
+    )
+    transcript = store.read_json(episode_id, PipelineStage.TRANSCRIBE, "transcript.json")
+    beyond = [s for s in transcript["segments"] if original_end <= s["start"] < original_end + 16]
+    assert beyond
+    beyond[0]["text"] += " Changed after approval."
+    store.write_json(episode_id, PipelineStage.TRANSCRIBE, "transcript.json", transcript)
+
+    moment = _analyze(tmp_workspace, episode_id).by_id(moment_id)
+
+    assert moment.status == MomentStatus.PENDING
+
+
+def test_edited_bounds_keep_the_decision_when_the_text_is_unchanged(tmp_workspace: Path) -> None:
+    from quackvideo.capabilities.pipeline import ReviewActionRequest, ReviewApproveTool
+
+    store, episode_id, moment_id = _analyzed_with_approval(tmp_workspace)
+    original_end = store.read_json(episode_id, PipelineStage.REVIEW, "review.json")["moments"][0]["end"]
+    ToolRunner().run(
+        ReviewApproveTool(),
+        ReviewActionRequest(episode_id=episode_id, workspace=tmp_workspace, moment_id=moment_id, end=original_end + 16),
+        tmp_workspace,
+    )
+    state = store.load_state(episode_id)
+    state.stages[PipelineStage.ANALYZE.value].input_hash = "none"
+    store.write_state(state)
+
+    moment = _analyze(tmp_workspace, episode_id).by_id(moment_id)
+
+    assert (moment.status, moment.end) == (MomentStatus.APPROVED, original_end + 16)
