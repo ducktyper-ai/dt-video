@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 
 from quackvideo.domain.models import Transcript, TranscriptSegment
@@ -17,6 +19,13 @@ def format_ts(seconds: float) -> str:
 
 def format_vtt(seconds: float) -> str:
     return format_ts(seconds).replace(",", ".")
+
+
+def window_digest(transcript: Transcript, start: float, end: float) -> str:
+    """SHA-256 of what a clip over start..end would caption: the clipped segments, their text and timing."""
+    clipped = slice_transcript(transcript, start, end)
+    payload = [(round(seg.start, 3), round(seg.end, 3), seg.text.strip()) for seg in clipped.segments]
+    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
 
 
 def slice_transcript(transcript: Transcript, start: float, end: float) -> Transcript:

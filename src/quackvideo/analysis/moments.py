@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 
+from quackvideo.analysis.captions import window_digest
 from quackvideo.domain.enums import ContentProfile
 from quackvideo.domain.models import (
     Chapter,
@@ -86,7 +87,8 @@ def rank_moments(
     windows = _windows(transcript, min_dur, max_dur)
     moments: list[Moment] = []
     for index, (start, end, text) in enumerate(windows):
-        moment_id = hashlib.sha256(f"{start:.2f}:{end:.2f}:{text[:40]}".encode()).hexdigest()[:10]
+        digest = hashlib.sha256(f"{start:.2f}:{end:.2f}:{text[:40]}".encode()).hexdigest()[:10]
+        moment_id = f"m{index:03d}-{digest}"
         prior_score = 0.0
         if moment_id in prior_by_id:
             signal = prior_by_id[moment_id]
@@ -98,7 +100,8 @@ def rank_moments(
         first_sentence = re.split(r"[.!?]", text, maxsplit=1)[0].strip() or text[:80]
         moments.append(
             Moment(
-                moment_id=f"m{index:03d}-{moment_id}",
+                moment_id=moment_id,
+                text_sha256=window_digest(transcript, round(start, 3), round(end, 3)),
                 start=round(start, 3),
                 end=round(end, 3),
                 title=first_sentence[:72] or f"Clip {index + 1}",

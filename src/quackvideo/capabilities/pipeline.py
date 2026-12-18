@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -9,11 +10,12 @@ from pydantic import BaseModel
 from zeo_core.contracts import CapabilityResult
 from zeo_core.tools import BaseZeoTool, ToolContext
 
-from quackvideo.analysis.captions import slice_transcript, write_markdown, write_srt, write_vtt
+from quackvideo.analysis.captions import slice_transcript, window_digest, write_markdown, write_srt, write_vtt
 from quackvideo.analysis.moments import chapters_from_transcript
 from quackvideo.domain.enums import ContentProfile, MomentStatus, PipelineStage, PlatformName
 from quackvideo.domain.models import (
     EpisodeState,
+    Moment,
     PerformanceSignal,
     ProjectConfig,
     QcIssue,
@@ -214,8 +216,26 @@ class AnalyzeTool(BaseZeoTool):
         store = _store(request.workspace)
         state = store.load_state(request.episode_id)
         settings = Settings()
-        payload = store.read_json(state.episode_id, PipelineStage.TRANSCRIBE, "transcript.json")
-        transcript = Transcript.model_validate(payload)
+        transcript, transcript_hash = _load_transcript(store, state.episode_id)
+        digest = state.source.sha256 if state.source else "none"
+        layout = store.layout(state.episode_id)
+        metrics_path = layout.stage_dir(PipelineStage.PACKAGE) / "metrics.json"
+        metrics_hash = sha256_file(metrics_path) if metrics_path.exists() else "none"
+        cache_key = f"{digest}:{transcript_hash}:{metrics_hash}"
+        review_file = layout.stage_dir(PipelineStage.REVIEW) / "review.json"
+        previous: ReviewManifest | None = None
+        if review_file.exists() and not request.force:
+            previous = ReviewManifest.model_validate(
+                store.read_json(state.episode_id, PipelineStage.REVIEW, "review.json")
+            )
+            if store.stage_complete(state, PipelineStage.ANALYZE, cache_key):
+                return CapabilityResult.ok(data=previous, msg="Analysis cache hit")
+            if any(m.status != MomentStatus.PENDING and m.text_sha256 is None for m in previous.moments):
+                return CapabilityResult.fail(
+                    msg="Review decisions were made on inputs this episode did not record, so they cannot be "
+                    "matched to the transcript. Run compose to use them as they are, or analyze --force to start over.",
+                    code="QC_REVIEW_UNVERIFIED",
+                )
         engine = _engine()
         source = Path(state.source.path) if state.source else None
         cuts: list[float] = []
@@ -224,7 +244,6 @@ class AnalyzeTool(BaseZeoTool):
                 cuts = detect_scenes(engine, source)
             except MediaError:
                 cuts = []
-        metrics_path = store.layout(state.episode_id).stage_dir(PipelineStage.PACKAGE) / "metrics.json"
         prior: list[PerformanceSignal] = []
         if metrics_path.exists():
             import json
@@ -232,14 +251,52 @@ class AnalyzeTool(BaseZeoTool):
             prior = [PerformanceSignal.model_validate(item) for item in json.loads(metrics_path.read_text())]
         provider = get_analysis_provider(settings.analysis_provider)
         moments = provider.propose(transcript, state.profile, cuts, prior)
+        dropped = 0
+        if previous:
+            record = state.stages.get(PipelineStage.ANALYZE.value)
+            recorded = (record.input_hash or "") if record else ""
+            # Older records hold the source digest alone, so their transcript counts as unknown.
+            same_transcript = recorded.startswith(f"{digest}:{transcript_hash}:")
+            moments, dropped = _carry_decisions(previous.moments, moments, transcript, same_transcript)
         chapters = chapters_from_transcript(transcript)
         review = ReviewManifest(episode_id=state.episode_id, moments=moments)
         review_path = store.write_json(state.episode_id, PipelineStage.ANALYZE, "review.json", review)
         store.write_json(state.episode_id, PipelineStage.ANALYZE, "chapters.json", chapters)
         store.write_json(state.episode_id, PipelineStage.REVIEW, "review.json", review)
-        digest = state.source.sha256 if state.source else "none"
-        store.mark_stage(state, PipelineStage.ANALYZE, "success", digest, [review_path], "analyzed")
-        return CapabilityResult.ok(data=review, msg=f"Proposed {len(moments)} moments")
+        store.mark_stage(state, PipelineStage.ANALYZE, "success", cache_key, [review_path], "analyzed")
+        note = f"; {dropped} earlier decisions no longer apply" if dropped else ""
+        return CapabilityResult.ok(data=review, msg=f"Proposed {len(moments)} moments{note}")
+
+
+def _carry_decisions(
+    previous: list[Moment], proposed: list[Moment], transcript: Transcript, same_transcript: bool
+) -> tuple[list[Moment], int]:
+    """Keep a review decision only where the transcript text it was made on is unchanged.
+
+    Returns the moments and how many decisions no longer apply.
+    """
+    decided = {m.moment_id: m for m in previous if m.status != MomentStatus.PENDING}
+    total = len(decided)
+    merged: list[Moment] = []
+    carried = 0
+    for moment in proposed:
+        old = decided.pop(moment.moment_id, None)
+        # The digest covers the bounds the decision was made on, which a reviewer may have edited.
+        if old and old.text_sha256 is not None and old.text_sha256 == window_digest(transcript, old.start, old.end):
+            kept = {
+                "status": old.status,
+                "notes": old.notes,
+                "start": old.start,
+                "end": old.end,
+                "text_sha256": old.text_sha256,
+            }
+            moment = moment.model_copy(update=kept)
+            carried += 1
+        merged.append(moment)
+    # A re-ranking can drop a decided moment; with the same transcript it is still valid.
+    if same_transcript:
+        return merged + list(decided.values()), 0
+    return merged, total - carried
 
 
 class ReviewApproveTool(BaseZeoTool):
@@ -258,8 +315,30 @@ class ReviewRejectTool(BaseZeoTool):
         return _mutate_review(request, MomentStatus.REJECTED)
 
 
+def _load_transcript(store: ArtifactStore, episode_id: str) -> tuple[Transcript, str]:
+    """Read the transcript once: the parsed value and its hash come from the same bytes."""
+    path = store.layout(episode_id).stage_dir(PipelineStage.TRANSCRIBE) / "transcript.json"
+    raw = path.read_bytes()
+    return Transcript.model_validate_json(raw), hashlib.sha256(raw).hexdigest()
+
+
 def _mutate_review(request: ReviewActionRequest, status: MomentStatus) -> CapabilityResult[ReviewManifest]:
     store = _store(request.workspace)
+    try:
+        transcript: Transcript | None
+        transcript, transcript_hash = _load_transcript(store, request.episode_id)
+    except FileNotFoundError:
+        transcript, transcript_hash = None, ""
+    if transcript is not None:
+        # A decision is recorded against the current transcript, so the review shown must come from it.
+        state = store.load_state(request.episode_id)
+        record = state.stages.get(PipelineStage.ANALYZE.value)
+        source = state.source.sha256 if state.source else "none"
+        if not record or not (record.input_hash or "").startswith(f"{source}:{transcript_hash}:"):
+            return CapabilityResult.fail(
+                msg="This review was not made from the current transcript; run analyze (or analyze --force) first",
+                code="QC_REVIEW_STALE",
+            )
     payload = store.read_json(request.episode_id, PipelineStage.REVIEW, "review.json")
     review = ReviewManifest.model_validate(payload)
     try:
@@ -273,6 +352,7 @@ def _mutate_review(request: ReviewActionRequest, status: MomentStatus) -> Capabi
         moment.start = request.start
     if request.end is not None:
         moment.end = request.end
+    moment.text_sha256 = window_digest(transcript, moment.start, moment.end) if transcript else None
     store.write_json(request.episode_id, PipelineStage.REVIEW, "review.json", review)
     store.write_json(request.episode_id, PipelineStage.ANALYZE, "review.json", review)
     return CapabilityResult.ok(data=review, msg=f"{status} {moment.moment_id}")
