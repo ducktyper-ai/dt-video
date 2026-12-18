@@ -108,14 +108,20 @@ class IngestTool(BaseZeoTool):
                     # The workspace copy is gone or changed: put the recorded recording back, state untouched.
                     held.parent.mkdir(parents=True, exist_ok=True)
                     partial = held.with_name(held.name + ".restoring")
-                    shutil.copy2(request.source, partial)
-                    if sha256_file(partial) != existing.source.sha256:
-                        partial.unlink(missing_ok=True)
-                        return CapabilityResult.fail(
-                            msg=f"The given recording no longer matches the one recorded for {episode_id}",
-                            code="QC_INGEST_FAIL",
+                    try:
+                        shutil.copy2(request.source, partial)
+                        if sha256_file(partial) != existing.source.sha256:
+                            return CapabilityResult.fail(
+                                msg=f"The given recording no longer matches the one recorded for {episode_id}",
+                                code="QC_INGEST_FAIL",
+                            )
+                        partial.replace(held)
+                    except OSError as exc:
+                        return CapabilityResult.fail_from_exc(
+                            msg="Restoring the recording failed", code="QC_INGEST_FAIL", exc=exc
                         )
-                    partial.replace(held)
+                    finally:
+                        partial.unlink(missing_ok=True)
                     return CapabilityResult.ok(data=existing, msg=f"Restored the recording of {episode_id}")
                 return CapabilityResult.fail(
                     msg=f"Episode {episode_id} already holds another recording or profile; use a different --title",

@@ -124,3 +124,19 @@ def test_restore_that_fails_the_saved_digest_is_an_error_and_keeps_nothing(
     assert _ingest(tmp_workspace, original) == "error"
     assert not source.exists()
     assert not list(source.parent.glob("*.restoring"))
+
+
+def test_failed_restore_copy_leaves_no_staged_file(tmp_workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store, episode_id, source = _ingested(tmp_workspace)
+    original = tmp_workspace / "original.mp4"
+    original.write_bytes(b"first recording")
+    source.unlink()
+
+    def half_copy(src: Path, dst: Path) -> None:
+        Path(dst).write_bytes(b"first rec")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pipeline.shutil, "copy2", half_copy)
+
+    assert _ingest(tmp_workspace, original) == "error"
+    assert not list(source.parent.glob("*.restoring"))
