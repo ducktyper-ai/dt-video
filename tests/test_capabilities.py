@@ -227,3 +227,35 @@ def test_edited_bounds_keep_the_decision_when_the_text_is_unchanged(tmp_workspac
     moment = _analyze(tmp_workspace, episode_id).by_id(moment_id)
 
     assert (moment.status, moment.end) == (MomentStatus.APPROVED, original_end + 16)
+
+
+def test_review_action_is_refused_when_the_transcript_changed_since_analysis(tmp_workspace: Path) -> None:
+    from quackvideo.capabilities.pipeline import ReviewActionRequest, ReviewApproveTool, ReviewRejectTool
+
+    store, episode_id, moment_id = _analyzed_with_approval(tmp_workspace)
+    review_before = store.read_json(episode_id, PipelineStage.REVIEW, "review.json")
+    _retranscribe(store, episode_id)
+
+    for tool in (ReviewApproveTool(), ReviewRejectTool()):
+        result = ToolRunner().run(
+            tool,
+            ReviewActionRequest(episode_id=episode_id, workspace=tmp_workspace, moment_id=moment_id),
+            tmp_workspace,
+        )
+        assert result.status.value == "error"
+    assert store.read_json(episode_id, PipelineStage.REVIEW, "review.json") == review_before
+
+
+def test_review_action_is_refused_on_a_review_not_made_by_analyze(tmp_workspace: Path) -> None:
+    from quackvideo.capabilities.pipeline import ReviewActionRequest, ReviewApproveTool
+
+    store, episode_id, moment_id = _analyzed_with_approval(tmp_workspace)
+    _record_legacy(store, episode_id, strip_text_hash=True)
+
+    result = ToolRunner().run(
+        ReviewApproveTool(),
+        ReviewActionRequest(episode_id=episode_id, workspace=tmp_workspace, moment_id=moment_id),
+        tmp_workspace,
+    )
+
+    assert result.status.value == "error"

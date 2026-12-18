@@ -318,6 +318,17 @@ class ReviewRejectTool(BaseZeoTool):
 
 def _mutate_review(request: ReviewActionRequest, status: MomentStatus) -> CapabilityResult[ReviewManifest]:
     store = _store(request.workspace)
+    transcript_file = store.layout(request.episode_id).stage_dir(PipelineStage.TRANSCRIBE) / "transcript.json"
+    if transcript_file.exists():
+        # A decision is recorded against the current transcript, so the review shown must come from it.
+        state = store.load_state(request.episode_id)
+        record = state.stages.get(PipelineStage.ANALYZE.value)
+        source = state.source.sha256 if state.source else "none"
+        if not record or not (record.input_hash or "").startswith(f"{source}:{sha256_file(transcript_file)}:"):
+            return CapabilityResult.fail(
+                msg="This review was not made from the current transcript; run analyze (or analyze --force) first",
+                code="QC_REVIEW_STALE",
+            )
     payload = store.read_json(request.episode_id, PipelineStage.REVIEW, "review.json")
     review = ReviewManifest.model_validate(payload)
     try:
