@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +89,44 @@ class IngestTool(BaseZeoTool):
     def run(self, request: IngestRequest, ctx: ToolContext) -> CapabilityResult[EpisodeState]:
         store = _store(request.workspace)
         title = request.title or request.source.stem
+        with store.episode_lock(store.episode_id_for(title)):
+            return self._ingest(request, store, title)
+
+    def _ingest(self, request: IngestRequest, store: ArtifactStore, title: str) -> CapabilityResult[EpisodeState]:
+        episode_id = store.episode_id_for(title)
+        # The id comes from the title alone: never reset an episode that already holds a recording.
+        if (store.episodes_dir / episode_id / "episode.json").exists():
+            existing = store.load_state(episode_id)
+            if existing.source:
+                if not request.source.is_file():
+                    return CapabilityResult.fail(msg=f"Source not found: {request.source}", code="QC_INGEST_FAIL")
+                same = sha256_file(request.source) == existing.source.sha256
+                if same and existing.profile == request.profile:
+                    held = Path(existing.source.path)
+                    if held.is_file() and sha256_file(held) == existing.source.sha256:
+                        return CapabilityResult.ok(data=existing, msg=f"Already ingested {episode_id}")
+                    # The workspace copy is gone or changed: put the recorded recording back, state untouched.
+                    held.parent.mkdir(parents=True, exist_ok=True)
+                    partial = held.with_name(held.name + ".restoring")
+                    try:
+                        shutil.copy2(request.source, partial)
+                        if sha256_file(partial) != existing.source.sha256:
+                            return CapabilityResult.fail(
+                                msg=f"The given recording no longer matches the one recorded for {episode_id}",
+                                code="QC_INGEST_FAIL",
+                            )
+                        partial.replace(held)
+                    except OSError as exc:
+                        return CapabilityResult.fail_from_exc(
+                            msg="Restoring the recording failed", code="QC_INGEST_FAIL", exc=exc
+                        )
+                    finally:
+                        partial.unlink(missing_ok=True)
+                    return CapabilityResult.ok(data=existing, msg=f"Restored the recording of {episode_id}")
+                return CapabilityResult.fail(
+                    msg=f"Episode {episode_id} already holds another recording or profile; use a different --title",
+                    code="QC_EPISODE_EXISTS",
+                )
         state = store.create_episode(title, request.profile)
         try:
             copied = store.ingest_source(state.episode_id, request.source)
